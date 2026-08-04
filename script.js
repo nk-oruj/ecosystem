@@ -1,215 +1,275 @@
-////////
-const cell_size = 8; // 4n number
-const side_size = ((Math.min(innerHeight, innerWidth) - 1) / cell_size) >> 0;
-const canv_size = side_size * cell_size;
+const CELL_SIZE = 4;
+const GRID_SIZE = Math.floor((Math.min(innerHeight, innerWidth) - 1) / CELL_SIZE);
+const CANVAS_SIZE = GRID_SIZE * CELL_SIZE;
+const TARGET_FRAME_RATE = 10;
 
-let essen_list = new Map();
-let jeager_list = new Map();
+const HUE_RANGE = 360;
+const HUE_COLORS = Array.from(
+    { length: HUE_RANGE },
+    (_, hue) => `hsl(${hue}, 100%, 60%)`
+);
+const PLANT_GROWTH_CHANCE = 0.2;
+const PLANT_MUTATION_RANGE = 4;
 
-const ij_parse = (s) => s.split(' ').map((a) => Number(a));
-const jg_parse = (v) => [v % 360, (v / 360) >> 0];
-const rad_diff = (a, b) => Math.min(Math.abs(a - b), 360 - Math.abs(a - b));
+const BUG_START_ENERGY = 80;
+const BUG_WALK_ENERGY_COST = 6;
+const BUG_MAX_FOOD_ENERGY = 12;
+const BUG_DIVISION_ENERGY = 160;
+const BUG_MUTATION_RANGE = 10;
+const BUG_INSET = Math.floor(CELL_SIZE / 4);
+const BUG_SIZE = Math.floor(CELL_SIZE / 2);
 
-const essen_growth_rate = 0.2; // <= 0.2; better performance ?
-const essen_mutate_rate = 4;
+// Positions are stored as row * GRID_SIZE + column, avoiding per-frame string parsing.
+let plants = new Map();
+let bugs = new Map();
 
-const jeager_start_energy = 80;
-const jeager_walk_energy = 6;
-const jeager_eat_max_energy = 12;
-const jeager_div_energy = 160;
-const jeager_mutate_rate = 10;
-////////
+// A bug can inspect at most eight cells. Reusing these avoids per-bug allocations.
+const openNeighborPositions = new Array(8);
+let canvasContext;
 
-////////
-const _m = (s, i) => (s + i) % s;
-
-const cycle = (s, f) => {
-    for (let i = 0; i < s; i++) {
-        for (let j = 0; j < s; j++) {
-            f(i, j);
-        }
-    }
-};
-////////
-
-////////
-function setup() {
-    createCanvas(canv_size, canv_size);
-    ellipseMode(CORNER);
-    frameRate(4);
-    noStroke();
+function getPosition(col, row) {
+    return row * GRID_SIZE + col;
 }
-////////
 
-////////
-function change() {
-    let jeager_temp = new Map();
+function getCol(position) {
+    return position % GRID_SIZE;
+}
 
-    jeager_list.forEach((value, coords) => {
-        coords = ij_parse(coords);
-        value = jg_parse(value);
+function getRow(position) {
+    return Math.floor(position / GRID_SIZE);
+}
 
-        value[1] -= jeager_walk_energy;
+// Bug state is stored compactly as energy * 360 + hue.
+function getBugHue(state) {
+    return wrapHue(state % HUE_RANGE);
+}
 
-        if (value[1] < 0) return;
+function getBugEnergy(state) {
+    return Math.floor(state / HUE_RANGE);
+}
 
-        let food_max = -1;
+function packBugState(hue, energy) {
+    return energy * HUE_RANGE + hue;
+}
 
-        let free_space = [];
-        let best_food = [];
+function hueDifference(firstHue, secondHue) {
+    const directDifference = Math.abs(firstHue - secondHue);
 
-        cycle(3, (k, l) => {
-            if (k == l && k == 1) return;
+    return Math.min(directDifference, HUE_RANGE - directDifference);
+}
 
-            let a = coords[0] + k - 1;
-            let b = coords[1] + l - 1;
+function wrapHue(hue) {
+    return (HUE_RANGE + hue) % HUE_RANGE;
+}
 
-            if (a < 0 || a >= side_size) return;
-            if (b < 0 || b >= side_size) return;
+function randomWithMax(length) {
+    return Math.floor(random(length));
+}
 
-            let essen = essen_list.get(`${a} ${b}`);
-            let jeager =
-                !jeager_list.has(`${a} ${b}`) && !jeager_temp.has(`${a} ${b}`);
+function mutateHue(hue, mutationRange) {
+    return wrapHue(hue + mutationRange - Math.round(random(mutationRange * 2)));
+}
 
-            let food = 180 - rad_diff(value[0], essen);
+function randomMapKey(map) {
+    const selectedIndex = randomWithMax(map.size);
+    let currentIndex = 0;
 
-            if (typeof essen !== 'undefined') {
-                if (food > food_max) {
-                    best_food.length = 0;
-                    food_max = food;
+    for (const key of map.keys()) {
+        if (currentIndex === selectedIndex) {
+            return key;
+        }
+
+        currentIndex++;
+    }
+}
+
+function isInBounds(index) {
+    return index >= 0 && index < GRID_SIZE;
+}
+
+function updateBugs() {
+    const nextBugs = new Map();
+    const currentBugs = bugs;
+    const currentPlants = plants;
+
+    currentBugs.forEach((state, position) => {
+        let energy = getBugEnergy(state) - BUG_WALK_ENERGY_COST;
+
+        if (energy >= 0) {
+            const col = getCol(position);
+            const row = getRow(position);
+
+            const hue = getBugHue(state);
+
+            let openPositionCount = 0;
+            let hasFood = false;
+
+            let bestFoodValue = -1;
+            let bestFoodPosition = -1;
+
+            for (let colOffset = 0; colOffset < 3; colOffset++) {
+                const neighborCol = col + colOffset - 1;
+
+                if (!isInBounds(neighborCol)) {
+                    continue;
                 }
 
-                best_food.push(`${a} ${b}`);
-            } else if (jeager) {
-                free_space.push(`${a} ${b}`);
-            }
-        });
+                for (let rowOffset = 0; rowOffset < 3; rowOffset++) {
+                    if (colOffset === 1 && rowOffset === 1) {
+                        continue;
+                    }
 
-        if (!best_food.length) {
-            if (free_space.length) {
-                let new_coords = free_space[random(free_space.length) >> 0];
+                    const neighborRow = row + rowOffset - 1;
 
-                jeager_temp.set(new_coords, 360 * value[1] + value[0]);
-            } else {
-                jeager_temp.set(
-                    `${coords[0]} ${coords[1]}`,
-                    360 * value[1] + value[0]
-                );
-            }
-        } else {
-            let energy = ((jeager_eat_max_energy * food_max) / 180) >> 0;
-            let new_coords = best_food[random(best_food.length) >> 0];
+                    if (!isInBounds(neighborRow)) {
+                        continue;
+                    }
 
-            essen_list.delete(new_coords);
+                    const neighborPosition = getPosition(neighborCol, neighborRow);
+                    const plantHue = currentPlants.get(neighborPosition);
 
-            value[1] += energy;
+                    if (typeof plantHue !== 'undefined') {
+                        const foodValue = 180 - hueDifference(hue, plantHue);
 
-            if (value[1] >= jeager_div_energy) {
-                value[1] -= jeager_start_energy;
+                        if (foodValue > bestFoodValue) {
+                            bestFoodValue = foodValue;
+                            bestFoodPosition = neighborPosition;
+                        }
 
-                let new_col = _m(
-                    360,
-                    value[0] +
-                        jeager_mutate_rate -
-                        Math.round(random(jeager_mutate_rate * 2))
-                );
-
-                jeager_temp.set(
-                    `${coords[0]} ${coords[1]}`,
-                    360 * jeager_start_energy + new_col
-                );
+                        hasFood = true;
+                    }
+                    else if (!currentBugs.has(neighborPosition) && !nextBugs.has(neighborPosition)) {
+                        openNeighborPositions[openPositionCount] = neighborPosition;
+                        openPositionCount++;
+                    }
+                }
             }
 
-            jeager_temp.set(new_coords, 360 * value[1] + value[0]);
+            if (!hasFood) {
+                if (openPositionCount > 0) {
+                    const nextPosition = openNeighborPositions[randomWithMax(openPositionCount)];
+
+                    nextBugs.set(nextPosition, packBugState(hue, energy));
+                }
+                else {
+                    nextBugs.set(position, packBugState(hue, energy));
+                }
+            }
+            else {
+                const foodEnergy = Math.floor(BUG_MAX_FOOD_ENERGY * (bestFoodValue / 180));
+                const foodPosition = bestFoodPosition;
+
+                currentPlants.delete(foodPosition);
+
+                energy += foodEnergy;
+
+                if (energy >= BUG_DIVISION_ENERGY) {
+                    if (energy - BUG_START_ENERGY > 0) {
+                        const newBugHue = mutateHue(hue, BUG_MUTATION_RANGE);
+                        const newBugState = packBugState(newBugHue, BUG_START_ENERGY);
+
+                        energy -= BUG_START_ENERGY;
+
+                        nextBugs.set(position, newBugState);
+                    }
+                }
+
+                const bugState = packBugState(hue, energy);
+
+                nextBugs.set(foodPosition, bugState);
+            }
         }
     });
 
-    jeager_list = new Map(jeager_temp);
+    bugs = nextBugs;
+}
 
-    ////////
-    essen_list.forEach((color, coords) => {
-        const r0 = random();
-        const essen_growth_rate = 0.2;
+function updatePlants() {
+    const currentBugs = bugs;
 
-        if (r0 > essen_growth_rate) return;
+    plants.forEach((plantHue, currentPosition) => {
+        if (random() < PLANT_GROWTH_CHANCE) {
+            const rowOffset = Math.floor(random() * 3);
+            const colOffset = Math.floor(random() * 3);
 
-        const a = ((r0 / essen_growth_rate) * 9) >> 0;
+            const newCol = getCol(currentPosition) + colOffset - 1;
+            const newRow = getRow(currentPosition) + rowOffset - 1;
 
-        const l = (a / 3) >> 0;
-        const k = a - l * 3; // a % 3
+            if (isInBounds(newCol) && isInBounds(newRow)) {
+                const newPlantPosition = getPosition(newCol, newRow);
 
-        coords = ij_parse(coords);
+                if (!plants.has(newPlantPosition) && !currentBugs.has(newPlantPosition)) {
+                    const newPlantHue = mutateHue(plantHue, PLANT_MUTATION_RANGE);
 
-        const i = coords[0] + k - 1;
-        const j = coords[1] + l - 1;
+                    plants.set(newPlantPosition, newPlantHue);
+                }
+            }
+        }
+    });
+}
 
-        if (i < 0 || i >= side_size) return;
-        if (j < 0 || j >= side_size) return;
+function ensurePopulationExists() {
+    if (plants.size === 0) {
+        const centerPosition = getPosition(
+            Math.floor(GRID_SIZE / 2),
+            Math.floor(GRID_SIZE / 2)
+        );
 
-        if (essen_list.has(`${i} ${j}`)) return;
-        if (jeager_list.has(`${i} ${j}`)) return;
+        plants.set(centerPosition, randomWithMax(HUE_RANGE));
+    }
+    else if (bugs.size === 0 && plants.size > 10) {
+        const plantPosition = randomMapKey(plants);
+        const plantHue = plants.get(plantPosition);
 
-        const m = essen_mutate_rate;
+        plants.delete(plantPosition);
+        bugs.set(plantPosition, packBugState(plantHue, BUG_START_ENERGY));
+    }
+}
 
-        essen_list.set(
-            `${i} ${j}`,
-            _m(360, color + m - Math.round(random(m * 2)))
+function updateSimulation() {
+    updateBugs();
+    updatePlants();
+    ensurePopulationExists();
+}
+
+function drawPlants() {
+    plants.forEach((plantHue, position) => {
+        canvasContext.fillStyle = HUE_COLORS[plantHue];
+        canvasContext.fillRect(
+            getCol(position) * CELL_SIZE,
+            getRow(position) * CELL_SIZE,
+            CELL_SIZE,
+            CELL_SIZE
         );
     });
-    ////////
-
-    ////////
-    if (!essen_list.size) {
-        let c = random(360) >> 0;
-        let i = (side_size / 2) >> 0;
-        let j = (side_size / 2) >> 0;
-
-        essen_list.set(`${i} ${j}`, c);
-    }
-
-    if (!jeager_list.size) {
-        if (essen_list.size > 10) {
-            let coords = [...essen_list.keys()][random(essen_list.size) >> 0];
-            let color = essen_list.get(coords);
-
-            essen_list.delete(coords);
-            jeager_list.set(coords, color + 360 * jeager_start_energy);
-        }
-    }
-    ////////
 }
-////////
 
-////////
+function drawBugs() {
+    bugs.forEach((packedState, position) => {
+        canvasContext.fillStyle = HUE_COLORS[getBugHue(packedState)];
+        canvasContext.fillRect(
+            getCol(position) * CELL_SIZE + BUG_INSET,
+            getRow(position) * CELL_SIZE + BUG_INSET,
+            BUG_SIZE,
+            BUG_SIZE
+        );
+    });
+}
+
+function setup() {
+    createCanvas(CANVAS_SIZE, CANVAS_SIZE);
+    ellipseMode(CORNER);
+    canvasContext = drawingContext;
+    canvasContext.imageSmoothingEnabled = false;
+    frameRate(TARGET_FRAME_RATE);
+    noStroke();
+}
+
 function draw() {
-    clear();
-    background('#22272e');
+    canvasContext.fillStyle = '#22272e';
+    canvasContext.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
 
-    essen_list.forEach((color, coords) => {
-        coords = ij_parse(coords);
-
-        fill(`hsl(${color}, 100%, 60%)`);
-        rect(
-            coords[0] * cell_size,
-            coords[1] * cell_size,
-            cell_size,
-            cell_size
-        );
-    });
-
-    jeager_list.forEach((value, coords) => {
-        coords = ij_parse(coords);
-        value = jg_parse(value);
-
-        fill(`hsl(${value[0]}, 100%, 60%)`);
-        rect(
-            (coords[0] * cell_size + cell_size / 4) >> 0,
-            (coords[1] * cell_size + cell_size / 4) >> 0,
-            (cell_size / 2) >> 0,
-            (cell_size / 2) >> 0
-        );
-    });
-
-    change();
+    drawPlants();
+    drawBugs();
+    updateSimulation();
 }
-////////
